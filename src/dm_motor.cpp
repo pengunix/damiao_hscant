@@ -1,70 +1,41 @@
-#include "motor.h"
+#include "dm_motor.hpp"
 
 namespace motor {
 
-Limit_param limit_param[Num_Of_Motor] = {
-    {12.5, 30, 10, 500, 5},         // DM4310
-    {12.5, 50, 10, 500, 5},         // DM4310_48V
-    {12.5, 10, 28, 500, 5},         // DM4340
-    {12.5, 10, 28, 500, 5},         // DM4340_48V
-    {12.5, 45, 12, 500, 5},         // DM6006
-    {12.5, 45, 20, 500, 5},         // DM8006
-    {12.5, 45, 54, 500, 5},         // DM8009
-    {12.5, 25, 200, 500, 5},        // DM10010L
-    {12.5, 20, 200, 500, 5},        // DM10010
-    {12.5, 280, 1, 500, 5},         // DMH3510
-    {12.5, 45, 10, 500, 5},         // DMH6215
-    {12.5, 45, 10, 500, 5},         // DMG6220
-    {4 * M_PI, 33, 14, 500, 5},     // RS00
-    {4 * M_PI, 44, 17, 500, 5},     // RS01
-    {4 * M_PI, 44, 17, 500, 5},     // RS02
-    {4 * M_PI, 20, 60, 5000, 100},  // RS03
-    {4 * M_PI, 15, 120, 5000, 100}, // RS04
-    {4 * M_PI, 50, 5.5, 500, 5},    // RS05
-    {4 * M_PI, 50, 36, 5000, 100},  // RS06
-};
-
-Motor::Motor(MotorType motor_type, Motor_id Slave_id, Motor_id Master_id)
-    : Master_id(Master_id), Slave_id(Slave_id), motor_type_(motor_type) {
-  this->limit_param_ = motor::limit_param[motor_type];
-
-  LOGI("Motor created: Slave ID %u, Master ID %u, Type %d", Slave_id, Master_id,
-       motor_type);
-  LOGI("limit_param: Q_MAX %.2f, TAU_MAX %.2f, KP_MAX %.2f, KD_MAX %.2f",
-       this->limit_param_.Q_MAX, this->limit_param_.TAU_MAX,
-       this->limit_param_.KP_MAX, this->limit_param_.KD_MAX);
-}
-
-Motor_Control::Motor_Control(sockcanpp::CanDriver *hscant_handler,
-                             int rt_priority, int tx_cpu, int rx_cpu)
+DmMotorControl::DmMotorControl(sockcanpp::CanDriver *hscant_handler,
+                               int rt_priority, int tx_cpu, int rx_cpu,
+                               int64_t tx_pacing_ns)
     : hscant_handler_(hscant_handler),
       owned_transport_(hscant_handler),
       transport_(&owned_transport_),
       rt_priority_(rt_priority),
       tx_cpu_(tx_cpu),
-      rx_cpu_(rx_cpu) {
+      rx_cpu_(rx_cpu),
+      tx_pacing_ns_(tx_pacing_ns) {
   for (auto &slot : fast_lookup_) {
     slot.store(nullptr, std::memory_order_relaxed);
   }
   start_threads();
 }
 
-Motor_Control::Motor_Control(ICanTransport *transport,
-                             int rt_priority, int tx_cpu, int rx_cpu)
+DmMotorControl::DmMotorControl(ICanTransport *transport,
+                               int rt_priority, int tx_cpu, int rx_cpu,
+                               int64_t tx_pacing_ns)
     : hscant_handler_(nullptr),
       transport_(transport),
       rt_priority_(rt_priority),
       tx_cpu_(tx_cpu),
-      rx_cpu_(rx_cpu) {
+      rx_cpu_(rx_cpu),
+      tx_pacing_ns_(tx_pacing_ns) {
   for (auto &slot : fast_lookup_) {
     slot.store(nullptr, std::memory_order_relaxed);
   }
   start_threads();
 }
 
-void Motor_Control::start_threads() {
+void DmMotorControl::start_threads() {
   stop_update_thread_.store(false, std::memory_order_release);
-  update_thread_ = std::thread(&Motor_Control::update_motor, this);
+  update_thread_ = std::thread(&DmMotorControl::update_motor, this);
   recv_thread_ = std::thread([this]() {
     rx_rt_result_ = motor_rt::configure_thread_rt(
         {"can_rx", SCHED_FIFO, rt_priority_, rx_cpu_});
@@ -74,8 +45,8 @@ void Motor_Control::start_threads() {
   });
 }
 
-Motor_Control::~Motor_Control() {
-  LOGW("Motor_Control Exited (tx_dropped=%lu, tx_err=%lu, rx_err=%lu, unknown_id=%lu)",
+DmMotorControl::~DmMotorControl() {
+  LOGW("DmMotorControl Exited (tx_dropped=%lu, tx_err=%lu, rx_err=%lu, unknown_id=%lu)",
        static_cast<unsigned long>(tx_dropped_count()),
        static_cast<unsigned long>(tx_error_count()),
        static_cast<unsigned long>(rx_error_count()),
@@ -99,7 +70,7 @@ Motor_Control::~Motor_Control() {
   }
 }
 
-void Motor_Control::register_motor_fast(Motor *motor) noexcept {
+void DmMotorControl::register_motor_fast(Motor *motor) noexcept {
   if (motor == nullptr) {
     return;
   }
@@ -125,7 +96,7 @@ void Motor_Control::register_motor_fast(Motor *motor) noexcept {
   }
 }
 
-Motor *Motor_Control::find_motor_fast(Motor_id id) const noexcept {
+Motor *DmMotorControl::find_motor_fast(Motor_id id) const noexcept {
   if (id < kMaxFastCanId) {
     return fast_lookup_[id].load(std::memory_order_acquire);
   }
@@ -139,7 +110,7 @@ Motor *Motor_Control::find_motor_fast(Motor_id id) const noexcept {
   return nullptr;
 }
 
-void Motor_Control::enable() {
+void DmMotorControl::enable() {
   const size_t n = motor_count_.load(std::memory_order_acquire);
   for (size_t idx = 0; idx < n; ++idx) {
     Motor *m = motor_list_[idx];
@@ -152,7 +123,7 @@ void Motor_Control::enable() {
   }
 }
 
-void Motor_Control::refresh_motor_status(const Motor &motor) {
+void DmMotorControl::refresh_motor_status(const Motor &motor) {
   Can_Send_Frame send_data;
   const uint32_t id = 0x7FF;
   const uint8_t can_low = motor.GetSlaveId() & 0xff;
@@ -165,7 +136,7 @@ void Motor_Control::refresh_motor_status(const Motor &motor) {
   }
 }
 
-void Motor_Control::refresh_allmotor_status() {
+void DmMotorControl::refresh_allmotor_status() {
   Can_Send_Frame send_data;
   const uint32_t id = 0x7FF;
   const size_t n = motor_count_.load(std::memory_order_acquire);
@@ -183,7 +154,7 @@ void Motor_Control::refresh_allmotor_status() {
   }
 }
 
-void Motor_Control::disable() {
+void DmMotorControl::disable() {
   const size_t n = motor_count_.load(std::memory_order_acquire);
   for (size_t idx = 0; idx < n; ++idx) {
     Motor *m = motor_list_[idx];
@@ -195,7 +166,7 @@ void Motor_Control::disable() {
   }
 }
 
-void Motor_Control::set_zero_position() {
+void DmMotorControl::set_zero_position() {
   const size_t n = motor_count_.load(std::memory_order_acquire);
   for (size_t idx = 0; idx < n; ++idx) {
     Motor *m = motor_list_[idx];
@@ -205,8 +176,8 @@ void Motor_Control::set_zero_position() {
   }
 }
 
-void Motor_Control::control_mit(Motor &motor, float kp, float kd, float q,
-                                float dq, float tau) noexcept {
+void DmMotorControl::control_mit(Motor &motor, float kp, float kd, float q,
+                                 float dq, float tau) noexcept {
   auto float_to_uint = [](float x, float xmin, float xmax,
                           uint8_t bits) noexcept -> uint16_t {
     if (x < xmin) x = xmin;
@@ -247,7 +218,7 @@ void Motor_Control::control_mit(Motor &motor, float kp, float kd, float q,
   }
 }
 
-void Motor_Control::control_pos_vel(Motor &DM_Motor, float pos, float vel) noexcept {
+void DmMotorControl::control_pos_vel(Motor &DM_Motor, float pos, float vel) noexcept {
   Motor_id id = DM_Motor.GetSlaveId();
   if (find_motor_fast(id) == nullptr) {
     unknown_can_id_.fetch_add(1, std::memory_order_relaxed);
@@ -265,7 +236,7 @@ void Motor_Control::control_pos_vel(Motor &DM_Motor, float pos, float vel) noexc
   }
 }
 
-void Motor_Control::control_vel(Motor &DM_Motor, float vel) noexcept {
+void DmMotorControl::control_vel(Motor &DM_Motor, float vel) noexcept {
   Motor_id id = DM_Motor.GetSlaveId();
   if (find_motor_fast(id) == nullptr) {
     unknown_can_id_.fetch_add(1, std::memory_order_relaxed);
@@ -282,7 +253,7 @@ void Motor_Control::control_vel(Motor &DM_Motor, float vel) noexcept {
   }
 }
 
-void Motor_Control::addMotor(
+void DmMotorControl::addMotor(
     std::initializer_list<std::shared_ptr<Motor>> Motor_list) {
   for (const auto &motor : Motor_list) {
     motors_.insert({motor->GetSlaveId(), motor});
@@ -292,7 +263,7 @@ void Motor_Control::addMotor(
   disable();
 }
 
-void Motor_Control::addMotor(
+void DmMotorControl::addMotor(
     const std::vector<std::shared_ptr<Motor>> &Motor_list) {
   for (const auto &motor : Motor_list) {
     motors_.insert({motor->GetSlaveId(), motor});
@@ -302,12 +273,12 @@ void Motor_Control::addMotor(
   disable();
 }
 
-void Motor_Control::changeMotorLimit(Motor &DM_Motor, float P_MAX, float Q_MAX,
-                                     float T_MAX) {
+void DmMotorControl::changeMotorLimit(Motor &DM_Motor, float P_MAX, float Q_MAX,
+                                      float T_MAX) {
   limit_param[DM_Motor.GetMotorType()] = {P_MAX, Q_MAX, T_MAX};
 }
 
-void Motor_Control::control_cmd(Motor_id id, uint8_t cmd) noexcept {
+void DmMotorControl::control_cmd(Motor_id id, uint8_t cmd) noexcept {
   struct can_frame frame {};
   frame.can_id = id;
   frame.can_dlc = 8;
@@ -320,7 +291,7 @@ void Motor_Control::control_cmd(Motor_id id, uint8_t cmd) noexcept {
   }
 }
 
-void Motor_Control::update_motor() {
+void DmMotorControl::update_motor() {
   tx_rt_result_ = motor_rt::configure_thread_rt(
       {"can_tx", SCHED_FIFO, rt_priority_, tx_cpu_});
 
@@ -337,12 +308,14 @@ void Motor_Control::update_motor() {
           tx_send_errors_.fetch_add(1, std::memory_order_relaxed);
         }
       }
-      motor_rt::sleep_relative_ns(800000);  // 800 us pacing
+      if (tx_pacing_ns_ > 0) {
+        motor_rt::sleep_relative_ns(tx_pacing_ns_);
+      }
     }
   }
 }
 
-void Motor_Control::write() {
+void DmMotorControl::write() {
   for (const auto &m : act_data_) {
     Motor *it = find_motor_fast(static_cast<Motor_id>(m.first));
     if (it != nullptr) {
@@ -355,7 +328,7 @@ void Motor_Control::write() {
   }
 }
 
-void Motor_Control::read() {
+void DmMotorControl::read() {
   for (auto &m : act_data_) {
     Motor *it = find_motor_fast(static_cast<Motor_id>(m.first));
     if (it != nullptr) {
@@ -368,7 +341,7 @@ void Motor_Control::read() {
   }
 }
 
-void Motor_Control::process_rx_frame(const struct can_frame &frame) noexcept {
+void DmMotorControl::process_rx_frame(const struct can_frame &frame) noexcept {
   if ((frame.can_id & CAN_ERR_FLAG) != 0u) {
     rx_error_frames_.fetch_add(1, std::memory_order_relaxed);
     return;
@@ -401,7 +374,7 @@ void Motor_Control::process_rx_frame(const struct can_frame &frame) noexcept {
   m->receive_data(receive_q, receive_dq, receive_tau);
 }
 
-void Motor_Control::get_motor_data() {
+void DmMotorControl::get_motor_data() {
   if (transport_ == nullptr) {
     return;
   }
@@ -412,7 +385,6 @@ void Motor_Control::get_motor_data() {
   }
   process_rx_frame(frame);
 
-  // Drain any additional buffered frames without blocking
   while (!stop_update_thread_.load(std::memory_order_relaxed) &&
          transport_->read_frame_nonblocking(frame) == 1) {
     process_rx_frame(frame);
