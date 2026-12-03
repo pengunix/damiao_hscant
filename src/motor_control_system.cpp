@@ -2,6 +2,7 @@
 
 #include <yaml-cpp/yaml.h>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 
 namespace motor_app {
@@ -41,6 +42,9 @@ motor::MotorType MotorControlSystem::stringToMotorType(const std::string& type_s
       {"RS04", motor::RS04},
       {"RS05", motor::RS05},
       {"RS06", motor::RS06},
+      {"IM6014", motor::IM6014},
+      {"UNITREE", motor::IM6014},
+      {"GO_M8010", motor::IM6014},
   };
 
   auto it = type_map.find(type_str);
@@ -51,6 +55,10 @@ motor::MotorType MotorControlSystem::stringToMotorType(const std::string& type_s
   return motor::RS06;
 }
 
+bool MotorControlSystem::isRs485Motor(motor::MotorType type) noexcept {
+  return type == motor::IM6014;
+}
+
 bool MotorControlSystem::loadConfiguration(const std::string& config_file) {
   try {
     YAML::Node config = YAML::LoadFile(config_file);
@@ -59,10 +67,41 @@ bool MotorControlSystem::loadConfiguration(const std::string& config_file) {
       LOGE("Missing 'global' section in config file");
       return false;
     }
-    zero_position_ = config["global"]["zero_position"].as<float>();
-    if (config["global"]["calf_gear_ratio"]) {
-      calf_gear_ratio_ = config["global"]["calf_gear_ratio"].as<float>();
+    const auto global = config["global"];
+    if (global["zero_position"]) {
+      zero_position_ = global["zero_position"].as<float>();
     }
+    if (global["calf_gear_ratio"]) {
+      calf_gear_ratio_ = global["calf_gear_ratio"].as<float>();
+    }
+    if (global["baudrate"]) {
+      default_baudrate_ = global["baudrate"].as<int>();
+    }
+    if (global["tx_pacing_us"]) {
+      default_tx_pacing_ns_ =
+          static_cast<int64_t>(global["tx_pacing_us"].as<int>()) * 1000LL;
+    }
+    if (global["can_tx_pacing_us"]) {
+      default_can_tx_pacing_ns_ =
+          static_cast<int64_t>(global["can_tx_pacing_us"].as<int>()) * 1000LL;
+    }
+
+    double parsed_rate_hz = 200.0;
+    if (global["control_rate"]) {
+      parsed_rate_hz = global["control_rate"].as<double>();
+    } else if (global["control_frequency"]) {
+      parsed_rate_hz = global["control_frequency"].as<double>();
+    } else if (global["frequency"]) {
+      parsed_rate_hz = global["frequency"].as<double>();
+    } else if (global["loop_rate"]) {
+      parsed_rate_hz = global["loop_rate"].as<double>();
+    }
+    if (!std::isfinite(parsed_rate_hz) || parsed_rate_hz <= 0.0 || parsed_rate_hz > 5000.0) {
+      LOGE("Invalid control_rate: %.2f Hz (must be in (0, 5000])", parsed_rate_hz);
+      return false;
+    }
+    control_rate_hz_ = parsed_rate_hz;
+    control_period_ns_ = static_cast<int64_t>(std::llround(1000000000.0 / control_rate_hz_));
 
     if (!config["motors"]) {
       LOGE("Missing 'motors' section in config file");
@@ -77,8 +116,22 @@ bool MotorControlSystem::loadConfiguration(const std::string& config_file) {
       MotorConfig cfg;
       cfg.name = motor_name;
       cfg.motor_type = stringToMotorType(motor_data["motor_type"].as<std::string>());
-      cfg.slave_id = motor_data["slave_id"].as<uint8_t>();
-      cfg.master_id = motor_data["master_id"].as<uint8_t>();
+      if (motor_data["protocol"]) {
+        cfg.protocol = motor_data["protocol"].as<std::string>();
+      }
+      if (motor_data["slave_id"]) {
+        cfg.slave_id = static_cast<uint8_t>(motor_data["slave_id"].as<int>());
+      } else if (motor_data["id"]) {
+        cfg.slave_id = static_cast<uint8_t>(motor_data["id"].as<int>());
+      } else {
+        LOGE("Motor %s missing 'slave_id' or 'id'", motor_name.c_str());
+        return false;
+      }
+      if (motor_data["master_id"]) {
+        cfg.master_id = static_cast<uint8_t>(motor_data["master_id"].as<int>());
+      } else {
+        cfg.master_id = cfg.slave_id;
+      }
 
       motor_configs_[motor_name] = cfg;
     }
@@ -96,10 +149,46 @@ bool MotorControlSystem::loadConfiguration(const std::string& config_file) {
 
       LegConfig cfg;
       cfg.name = leg_data["name"].as<std::string>();
-      cfg.can_port = leg_data["can_port"].as<std::string>();
+      if (leg_data["can_port"]) {
+        cfg.can_port = leg_data["can_port"].as<std::string>();
+      }
+      if (leg_data["serial_port"]) {
+        cfg.serial_port = leg_data["serial_port"].as<std::string>();
+      }
+      if (leg_data["port"]) {
+        const std::string p = leg_data["port"].as<std::string>();
+        if (p.rfind("/dev/", 0) == 0 && cfg.serial_port.empty()) {
+          cfg.serial_port = p;
+        } else if (cfg.can_port.empty()) {
+          cfg.can_port = p;
+        }
+      }
+      if (cfg.can_port.empty() && cfg.serial_port.empty()) {
+        LOGE("Leg %s missing 'can_port', 'serial_port', or 'port'", leg_name.c_str());
+        return false;
+      }
+
+      if (leg_data["bus_type"]) {
+        cfg.bus_type = leg_data["bus_type"].as<std::string>();
+      }
+      if (leg_data["protocol"]) {
+        cfg.protocol = leg_data["protocol"].as<std::string>();
+      }
+      cfg.baudrate = leg_data["baudrate"] ? leg_data["baudrate"].as<int>() : default_baudrate_;
+      cfg.tx_pacing_ns = leg_data["tx_pacing_us"]
+                             ? static_cast<int64_t>(leg_data["tx_pacing_us"].as<int>()) * 1000LL
+                             : default_tx_pacing_ns_;
+      cfg.can_tx_pacing_ns = leg_data["can_tx_pacing_us"]
+                                 ? static_cast<int64_t>(leg_data["can_tx_pacing_us"].as<int>()) * 1000LL
+                                 : default_can_tx_pacing_ns_;
+
       cfg.num_motors = 0;
-      cfg.zero_position_indices = leg_data["zero_position_indices"].as<int>();
-      cfg.zero_position_offset = leg_data["zero_position_offset"].as<int>();
+      cfg.zero_position_indices = leg_data["zero_position_indices"]
+                                      ? leg_data["zero_position_indices"].as<int>()
+                                      : -1;
+      cfg.zero_position_offset = leg_data["zero_position_offset"]
+                                     ? leg_data["zero_position_offset"].as<int>()
+                                     : 0;
 
       for (const auto& motor_ref : leg_data["motors"]) {
         cfg.motor_names.push_back(motor_ref.as<std::string>());
@@ -125,7 +214,8 @@ bool MotorControlSystem::loadConfiguration(const std::string& config_file) {
       return false;
     }
 
-    LOGI("Configuration loaded successfully");
+    LOGI("Configuration loaded successfully (control_rate=%.1f Hz, period=%ld ns)",
+         control_rate_hz_, static_cast<long>(control_period_ns_));
     return true;
   } catch (const YAML::Exception& e) {
     LOGE("Failed to load configuration: %s", e.what());
@@ -134,7 +224,8 @@ bool MotorControlSystem::loadConfiguration(const std::string& config_file) {
 }
 
 bool MotorControlSystem::initialize(int can_rt_priority, int tx_cpu, int rx_cpu,
-                                    TransportFactory transport_factory) {
+                                    TransportFactory transport_factory,
+                                    SerialTransportFactory serial_factory) {
   num_runtime_legs_ = 0;
   total_motors_ = 0;
 
@@ -144,6 +235,69 @@ bool MotorControlSystem::initialize(int can_rt_priority, int tx_cpu, int rx_cpu,
   motor_state_msg_.vel.clear();
   motor_state_msg_.tau.clear();
 #endif
+
+  std::map<std::string, motor::IMotorBus*> can_bus_by_port;
+  std::map<std::string, motor::IMotorBus*> rs485_bus_by_port;
+
+  auto get_or_create_can_bus = [&](const std::string& port,
+                                   int64_t can_pacing_ns) -> motor::IMotorBus* {
+    auto existing = can_bus_by_port.find(port);
+    if (existing != can_bus_by_port.end()) {
+      return existing->second;
+    }
+    std::unique_ptr<motor::IMotorBus> ctrl;
+    if (transport_factory) {
+      auto transport = transport_factory(port);
+      if (!transport) {
+        LOGE("CAN transport factory returned null for %s", port.c_str());
+        return nullptr;
+      }
+      ctrl = std::make_unique<motor::DmMotorControl>(
+          transport.get(), can_rt_priority, tx_cpu, rx_cpu, can_pacing_ns);
+      owned_transports_.push_back(std::move(transport));
+    } else {
+      auto driver = std::make_unique<sockcanpp::CanDriver>(port, CAN_RAW);
+      driver->setErrorFilter();
+      ctrl = std::make_unique<motor::DmMotorControl>(
+          driver.get(), can_rt_priority, tx_cpu, rx_cpu, can_pacing_ns);
+      owned_drivers_.push_back(std::move(driver));
+    }
+    motor::IMotorBus* raw = ctrl.get();
+    can_bus_by_port[port] = raw;
+    owned_controllers_.push_back(std::move(ctrl));
+    return raw;
+  };
+
+  auto get_or_create_rs485_bus = [&](const std::string& port, int baudrate,
+                                     int64_t tx_pacing_ns) -> motor::IMotorBus* {
+    auto existing = rs485_bus_by_port.find(port);
+    if (existing != rs485_bus_by_port.end()) {
+      return existing->second;
+    }
+    std::unique_ptr<motor::IMotorBus> ctrl;
+    if (serial_factory) {
+      auto st = serial_factory(port, baudrate);
+      if (!st) {
+        LOGE("Serial transport factory returned null for %s", port.c_str());
+        return nullptr;
+      }
+      ctrl = std::make_unique<motor::UnitreeMotorControl>(
+          st.get(), can_rt_priority, tx_cpu, rx_cpu, tx_pacing_ns);
+      owned_serial_transports_.push_back(std::move(st));
+    } else {
+      auto rs_ctrl = std::make_unique<motor::UnitreeMotorControl>(
+          port, baudrate, can_rt_priority, tx_cpu, rx_cpu, tx_pacing_ns);
+      if (!rs_ctrl->is_connected()) {
+        LOGE("Failed to open RS485 serial port %s", port.c_str());
+        return nullptr;
+      }
+      ctrl = std::move(rs_ctrl);
+    }
+    motor::IMotorBus* raw = ctrl.get();
+    rs485_bus_by_port[port] = raw;
+    owned_controllers_.push_back(std::move(ctrl));
+    return raw;
+  };
 
   for (const auto& leg_name : leg_names_) {
     const auto& leg_config = leg_configs_[leg_name];
@@ -156,33 +310,13 @@ bool MotorControlSystem::initialize(int can_rt_priority, int tx_cpu, int rx_cpu,
       return false;
     }
 
-    LOGI("Initializing leg: %s (CAN port %s)", leg_config.name.c_str(),
-         leg_config.can_port.c_str());
-
-    std::unique_ptr<motor::Motor_Control> controller;
-    if (transport_factory) {
-      auto transport = transport_factory(leg_config.can_port);
-      if (!transport) {
-        LOGE("Transport factory returned null for %s", leg_config.can_port.c_str());
-        return false;
-      }
-      controller = std::make_unique<motor::Motor_Control>(
-          transport.get(), can_rt_priority, tx_cpu, rx_cpu);
-      owned_transports_.push_back(std::move(transport));
-    } else {
-      auto driver = std::make_unique<sockcanpp::CanDriver>(leg_config.can_port, CAN_RAW);
-      driver->setErrorFilter();
-      controller = std::make_unique<motor::Motor_Control>(
-          driver.get(), can_rt_priority, tx_cpu, rx_cpu);
-      owned_drivers_.push_back(std::move(driver));
-    }
-
-    std::vector<std::shared_ptr<motor::Motor>> leg_motors;
-    leg_motors.reserve(leg_config.num_motors);
-
     RuntimeLeg& rt_leg = runtime_legs_[num_runtime_legs_];
-    rt_leg.controller = controller.get();
     rt_leg.num_motors = 0;
+
+    std::vector<std::shared_ptr<motor::Motor>> leg_can_motors;
+    std::vector<std::shared_ptr<motor::Motor>> leg_rs485_motors;
+    motor::IMotorBus* leg_can_bus = nullptr;
+    motor::IMotorBus* leg_rs485_bus = nullptr;
 
     for (size_t i = 0; i < static_cast<size_t>(leg_config.num_motors); ++i) {
       const std::string& motor_name = leg_config.motor_names[i];
@@ -197,10 +331,60 @@ bool MotorControlSystem::initialize(int can_rt_priority, int tx_cpu, int rx_cpu,
       }
 
       const MotorConfig& mcfg = m_it->second;
+      const std::string proto = !mcfg.protocol.empty() ? mcfg.protocol : leg_config.protocol;
+      if (proto == "rs_native") {
+        LOGE("Motor %s requests 'rs_native' protocol (rs_motor.cpp), which is not implemented yet.",
+             motor_name.c_str());
+        return false;
+      }
+
+      bool use_rs485 = isRs485Motor(mcfg.motor_type) || (proto == "unitree") || (proto == "rs485");
+      if (leg_config.bus_type == "rs485" || leg_config.bus_type == "serial") {
+        use_rs485 = true;
+      } else if (leg_config.bus_type == "can") {
+        use_rs485 = false;
+      } else if (!use_rs485 && leg_config.can_port.empty() && !leg_config.serial_port.empty()) {
+        use_rs485 = true;
+      }
+
+      motor::IMotorBus* bus = nullptr;
+      if (use_rs485) {
+        const std::string& port =
+            !leg_config.serial_port.empty() ? leg_config.serial_port : leg_config.can_port;
+        if (port.empty()) {
+          LOGE("Leg %s motor %s requires RS485 serial_port", leg_name.c_str(), motor_name.c_str());
+          return false;
+        }
+        if (leg_rs485_bus == nullptr) {
+          LOGI("Initializing leg %s RS485 port %s (baudrate=%d)",
+               leg_config.name.c_str(), port.c_str(), leg_config.baudrate);
+          leg_rs485_bus = get_or_create_rs485_bus(port, leg_config.baudrate, leg_config.tx_pacing_ns);
+          if (leg_rs485_bus == nullptr) {
+            return false;
+          }
+        }
+        bus = leg_rs485_bus;
+      } else {
+        const std::string& port = leg_config.can_port;
+        if (port.empty()) {
+          LOGE("Leg %s motor %s requires CAN can_port", leg_name.c_str(), motor_name.c_str());
+          return false;
+        }
+        if (leg_can_bus == nullptr) {
+          LOGI("Initializing leg %s CAN port %s", leg_config.name.c_str(), port.c_str());
+          leg_can_bus = get_or_create_can_bus(port, leg_config.can_tx_pacing_ns);
+          if (leg_can_bus == nullptr) {
+            return false;
+          }
+        }
+        bus = leg_can_bus;
+      }
+
       auto motor_ptr = std::make_shared<motor::Motor>(
           mcfg.motor_type, mcfg.slave_id, mcfg.master_id);
 
       RuntimeMotorSlot& slot = rt_leg.motors[rt_leg.num_motors];
+      slot.controller = bus;
       slot.motor_ptr = motor_ptr.get();
       slot.direction = leg_config.directions[i];
       if (leg_config.zero_position_indices == static_cast<int>(i)) {
@@ -220,7 +404,11 @@ bool MotorControlSystem::initialize(int can_rt_priority, int tx_cpu, int rx_cpu,
       ++rt_leg.num_motors;
       ++total_motors_;
 
-      leg_motors.push_back(motor_ptr);
+      if (use_rs485) {
+        leg_rs485_motors.push_back(motor_ptr);
+      } else {
+        leg_can_motors.push_back(motor_ptr);
+      }
       owned_motors_.push_back(motor_ptr);
 
 #ifdef USE_ROS
@@ -228,8 +416,13 @@ bool MotorControlSystem::initialize(int can_rt_priority, int tx_cpu, int rx_cpu,
 #endif
     }
 
-    controller->addMotor(leg_motors);
-    owned_controllers_.push_back(std::move(controller));
+    if (leg_can_bus != nullptr && !leg_can_motors.empty()) {
+      leg_can_bus->addMotor(leg_can_motors);
+    }
+    if (leg_rs485_bus != nullptr && !leg_rs485_motors.empty()) {
+      leg_rs485_bus->addMotor(leg_rs485_motors);
+    }
+
     ++num_runtime_legs_;
   }
 
@@ -238,15 +431,14 @@ bool MotorControlSystem::initialize(int can_rt_priority, int tx_cpu, int rx_cpu,
   pub_state_frame_.count = total_motors_;
 
 #ifdef USE_ROS
-  // Pre-allocate message vectors once at startup so publishing never reallocates.
   motor_state_msg_.pos.resize(total_motors_, 0.0);
   motor_state_msg_.vel.resize(total_motors_, 0.0);
   motor_state_msg_.tau.resize(total_motors_, 0.0);
 #endif
 
-  for (size_t l = 0; l < num_runtime_legs_; ++l) {
-    runtime_legs_[l].controller->enable();
-    LOGI("Enabled motor control for leg index %zu", l);
+  for (size_t i = 0; i < owned_controllers_.size(); ++i) {
+    owned_controllers_[i]->enable();
+    LOGI("Enabled motor bus controller[%zu]", i);
   }
 
   LOGI("=================================================");
@@ -259,7 +451,7 @@ bool MotorControlSystem::initialize(int can_rt_priority, int tx_cpu, int rx_cpu,
            m->Get_Position());
     }
   }
-  LOGI("Total motors: %zu", total_motors_);
+  LOGI("Total motors: %zu, Buses: %zu", total_motors_, owned_controllers_.size());
   LOGI("=================================================");
   return true;
 }
@@ -308,12 +500,10 @@ bool MotorControlSystem::waitAndPublishState(
 #endif
 
 void MotorControlSystem::controlStep() noexcept {
-  // Lock-free command pickup
   cmd_buffer_.try_read(active_cmds_);
 
   for (size_t l = 0; l < num_runtime_legs_; ++l) {
     const RuntimeLeg& leg = runtime_legs_[l];
-    motor::Motor_Control* ctrl = leg.controller;
     for (size_t i = 0; i < leg.num_motors; ++i) {
       const RuntimeMotorSlot& slot = leg.motors[i];
       const MotorCommand& cmd = active_cmds_.cmds[slot.flat_index];
@@ -322,7 +512,7 @@ void MotorControlSystem::controlStep() noexcept {
       const float dq_cmd = cmd.dq * dir * slot.gear_ratio;
       const float tau_cmd = cmd.tau * dir * slot.inv_gear_ratio;
 
-      ctrl->control_mit(*slot.motor_ptr, cmd.kp, cmd.kd, q_cmd, dq_cmd, tau_cmd);
+      slot.controller->control_mit(*slot.motor_ptr, cmd.kp, cmd.kd, q_cmd, dq_cmd, tau_cmd);
     }
   }
 }
@@ -432,6 +622,7 @@ void MotorControlSystem::shutdown() {
   owned_motors_.clear();
   owned_drivers_.clear();
   owned_transports_.clear();
+  owned_serial_transports_.clear();
 }
 
 void MotorControlSystem::logDiagnostics() const {
@@ -440,7 +631,7 @@ void MotorControlSystem::logDiagnostics() const {
     if (!c) continue;
     const auto tx_rt = c->tx_rt_result();
     const auto rx_rt = c->rx_rt_result();
-    LOGI("CAN[%zu]: tx_sched=%s(prio=%d) rx_sched=%s(prio=%d) tx_drop=%lu tx_err=%lu rx_err=%lu unknown_id=%lu",
+    LOGI("BUS[%zu]: tx_sched=%s(prio=%d) rx_sched=%s(prio=%d) tx_drop=%lu tx_err=%lu rx_err=%lu unknown_id=%lu",
          i,
          tx_rt.active_policy == SCHED_FIFO ? "SCHED_FIFO" : "SCHED_OTHER",
          tx_rt.active_priority,
@@ -449,7 +640,7 @@ void MotorControlSystem::logDiagnostics() const {
          static_cast<unsigned long>(c->tx_dropped_count()),
          static_cast<unsigned long>(c->tx_error_count()),
          static_cast<unsigned long>(c->rx_error_count()),
-         static_cast<unsigned long>(c->unknown_can_id_count()));
+         static_cast<unsigned long>(c->unknown_id_count()));
   }
 }
 

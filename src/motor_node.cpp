@@ -39,7 +39,7 @@ int main(int argc, char** argv) {
   int ros_first_cpu = -1;
   int ros_last_cpu = -1;
   if (ncpu >= 8) {
-    // big.LITTLE layout: Cortex-A72 (4..7) for RT control/CAN, Cortex-A53 (0..3) for ROS/DDS.
+    // big.LITTLE layout: Cortex-A72 (4..7) for RT control/buses, Cortex-A53 (0..3) for ROS/DDS.
     rt_loop_cpu = 4;
     can_rx_cpu = 5;
     can_tx_cpu = 6;
@@ -112,11 +112,13 @@ int main(int argc, char** argv) {
   }
 
   RCLCPP_INFO(node->get_logger(),
-              "Motor node starting 200Hz RT loop (SCHED_FIFO prio=80, rt_cpu=%d, can_rx_cpu=%d, can_tx_cpu=%d)",
+              "Motor node starting %.1fHz RT loop (period=%ld ns, SCHED_FIFO prio=80, rt_cpu=%d, rx_cpu=%d, tx_cpu=%d)",
+              motor_system->controlRateHz(),
+              static_cast<long>(motor_system->controlPeriodNs()),
               rt_loop_cpu, can_rx_cpu, can_tx_cpu);
 
   motor_app::RtLoopOptions rt_opts{};
-  rt_opts.period_ns = 5000000;  // 200 Hz
+  rt_opts.period_ns = motor_system->controlPeriodNs();
   rt_opts.rt_priority = 80;
   rt_opts.rt_cpu = rt_loop_cpu;
   rt_opts.lock_memory = true;

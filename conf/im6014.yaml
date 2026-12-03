@@ -1,0 +1,67 @@
+# IM6014 RS485 Motor and Leg Configuration
+# Each leg uses an independent Linux serial port (/dev/ttyUSB0 ~ /dev/ttyUSB3).
+
+global:
+  control_rate: 200               # Adjustable control loop rate in Hz (default: 200)
+  zero_position: 1.5707963267948
+  calf_gear_ratio: 1.0
+  baudrate: 6000000
+  tx_pacing_us: 300
+
+motors:
+  FL_M0: { motor_type: IM6014, slave_id: 0 }
+  FL_M1: { motor_type: IM6014, slave_id: 1 }
+  FL_M2: { motor_type: IM6014, slave_id: 2 }
+  FL_M3: { motor_type: IM6014, slave_id: 3 }
+
+  FR_M0: { motor_type: IM6014, slave_id: 0 }
+  FR_M1: { motor_type: IM6014, slave_id: 1 }
+  FR_M2: { motor_type: IM6014, slave_id: 2 }
+  FR_M3: { motor_type: IM6014, slave_id: 3 }
+
+  BL_M0: { motor_type: IM6014, slave_id: 0 }
+  BL_M1: { motor_type: IM6014, slave_id: 1 }
+  BL_M2: { motor_type: IM6014, slave_id: 2 }
+  BL_M3: { motor_type: IM6014, slave_id: 3 }
+
+  BR_M0: { motor_type: IM6014, slave_id: 0 }
+  BR_M1: { motor_type: IM6014, slave_id: 1 }
+  BR_M2: { motor_type: IM6014, slave_id: 2 }
+  BR_M3: { motor_type: IM6014, slave_id: 3 }
+
+legs:
+  FL:
+    name: "Front Left"
+    serial_port: "/dev/ttyUSB0"
+    baudrate: 6000000
+    motors: [FL_M0, FL_M1, FL_M2, FL_M3]
+    directions: [1, 1, 1, -1]
+    zero_position_indices: 2
+    zero_position_offset: 1
+
+  FR:
+    name: "Front Right"
+    serial_port: "/dev/ttyUSB1"
+    baudrate: 6000000
+    motors: [FR_M0, FR_M1, FR_M2, FR_M3]
+    directions: [1, -1, 1, -1]
+    zero_position_indices: 2
+    zero_position_offset: -1
+
+  BL:
+    name: "Back Left"
+    serial_port: "/dev/ttyUSB2"
+    baudrate: 6000000
+    motors: [BL_M0, BL_M1, BL_M2, BL_M3]
+    directions: [-1, 1, 1, -1]
+    zero_position_indices: 2
+    zero_position_offset: 1
+
+  BR:
+    name: "Back Right"
+    serial_port: "/dev/ttyUSB3"
+    baudrate: 6000000
+    motors: [BR_M0, BR_M1, BR_M2, BR_M3]
+    directions: [-1, -1, 1, -1]
+    zero_position_indices: 2
+    zero_position_offset: -1

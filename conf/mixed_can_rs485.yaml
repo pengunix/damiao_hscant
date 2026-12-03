@@ -1,0 +1,67 @@
+# Mixed CAN (DM/RS) and RS485 (IM6014) Configuration Example
+# Demonstrates adjustable control_rate and mixing CAN + RS485 motors within a leg.
+
+global:
+  control_rate: 500               # Adjustable control loop frequency (Hz)
+  zero_position: 1.5707963267948
+  calf_gear_ratio: 1.5
+  baudrate: 6000000
+  tx_pacing_us: 300
+
+motors:
+  FL_M0: { motor_type: DM8006, slave_id: 0x01, master_id: 0x11 }
+  FL_M1: { motor_type: DM8006, slave_id: 0x02, master_id: 0x12 }
+  FL_M2: { motor_type: DM8006, slave_id: 0x03, master_id: 0x13 }
+  FL_M3: { motor_type: IM6014, slave_id: 0 }
+
+  FR_M0: { motor_type: DM8006, slave_id: 0x01, master_id: 0x11 }
+  FR_M1: { motor_type: DM8006, slave_id: 0x02, master_id: 0x12 }
+  FR_M2: { motor_type: DM8006, slave_id: 0x03, master_id: 0x13 }
+  FR_M3: { motor_type: IM6014, slave_id: 0 }
+
+  BL_M0: { motor_type: DM8006, slave_id: 0x01, master_id: 0x11 }
+  BL_M1: { motor_type: DM8006, slave_id: 0x02, master_id: 0x12 }
+  BL_M2: { motor_type: DM8006, slave_id: 0x03, master_id: 0x13 }
+  BL_M3: { motor_type: IM6014, slave_id: 0 }
+
+  BR_M0: { motor_type: DM8006, slave_id: 0x01, master_id: 0x11 }
+  BR_M1: { motor_type: DM8006, slave_id: 0x02, master_id: 0x12 }
+  BR_M2: { motor_type: DM8006, slave_id: 0x03, master_id: 0x13 }
+  BR_M3: { motor_type: IM6014, slave_id: 0 }
+
+legs:
+  FL:
+    name: "Front Left"
+    can_port: "can0"
+    serial_port: "/dev/ttyUSB0"
+    motors: [FL_M0, FL_M1, FL_M2, FL_M3]
+    directions: [1, 1, 1, -1]
+    zero_position_indices: 2
+    zero_position_offset: 1
+
+  FR:
+    name: "Front Right"
+    can_port: "can1"
+    serial_port: "/dev/ttyUSB1"
+    motors: [FR_M0, FR_M1, FR_M2, FR_M3]
+    directions: [1, -1, -1, 1]
+    zero_position_indices: 2
+    zero_position_offset: -1
+
+  BL:
+    name: "Back Left"
+    can_port: "can2"
+    serial_port: "/dev/ttyUSB2"
+    motors: [BL_M0, BL_M1, BL_M2, BL_M3]
+    directions: [-1, 1, 1, -1]
+    zero_position_indices: 2
+    zero_position_offset: 1
+
+  BR:
+    name: "Back Right"
+    can_port: "can3"
+    serial_port: "/dev/ttyUSB3"
+    motors: [BR_M0, BR_M1, BR_M2, BR_M3]
+    directions: [-1, -1, -1, 1]
+    zero_position_indices: 2
+    zero_position_offset: -1
