@@ -1,3 +1,7 @@
+/**
+ * @file rs485_loopback.hpp
+ * @brief 双串口 RS485 硬件回环延迟测量核心引擎（支持单向 A->B 与半双工乒乓 A->B->A 测量）。
+ */
 #ifndef RS485_LOOPBACK_HPP
 #define RS485_LOOPBACK_HPP
 

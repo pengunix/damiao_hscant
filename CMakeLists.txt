@@ -98,4 +98,15 @@ if(BUILD_TESTING)
   endif()
 endif()
 
+
+find_package(Doxygen QUIET)
+if(DOXYGEN_FOUND)
+  add_custom_target(doc
+    COMMAND ${DOXYGEN_EXECUTABLE} ${PROJECT_SOURCE_DIR}/Doxyfile
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    COMMENT "Generating Chinese Doxygen API documentation"
+    VERBATIM
+  )
+endif()
+
 ament_package()

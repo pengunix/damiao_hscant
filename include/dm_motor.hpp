@@ -1,3 +1,7 @@
+/**
+ * @file dm_motor.hpp
+ * @brief 达妙（DM 系列）与灵足 DM 兼容模式（RS 系列）共用 CAN-MIT 协议驱动及零分配 SocketCAN 传输层。
+ */
 #ifndef DM_MOTOR_HPP
 #define DM_MOTOR_HPP
 
@@ -29,6 +33,9 @@
 namespace motor {
 
 #pragma pack(1)
+/**
+ * @brief CAN 接收帧结构（兼容旧协议定义）。
+ */
 typedef struct {
   uint8_t FrameHeader;
   uint8_t CMD;
@@ -40,6 +47,9 @@ typedef struct {
   uint8_t frameEnd;
 } Can_Receive_Frame;
 
+/**
+ * @brief CAN 发送帧结构。
+ */
 typedef struct {
   uint8_t FrameHeader[2] = {0x55, 0xAA};
   uint8_t FrameLen = 0x1e;
@@ -62,7 +72,9 @@ typedef struct {
 } Can_Send_Frame;
 #pragma pack()
 
-// Abstract low-level CAN frame transport.
+/**
+ * @brief 底层 CAN 帧收发抽象接口（便于与硬件解耦并在 CTest 中注入 Mock 传输）。
+ */
 class ICanTransport {
  public:
   virtual ~ICanTransport() = default;
@@ -72,6 +84,12 @@ class ICanTransport {
   virtual const char *interface_name() const noexcept = 0;
 };
 
+/**
+ * @brief 直接基于 sockcanpp::CanDriver 底层文件描述符的零分配 SocketCAN 传输实现。
+ *
+ * 通过直接调用 POSIX ::poll()、::read()、::write() 绕过 libsockcanpp 热路径中的
+ * std::string 构造及堆分配互斥锁。
+ */
 class SocketCanTransport final : public ICanTransport {
  public:
   SocketCanTransport() noexcept = default;
@@ -153,11 +171,13 @@ class SocketCanTransport final : public ICanTransport {
   char iface_name_[32]{};
 };
 
-// CAN-MIT controller shared by Damiao (DM*) and Robstride DM-compatible (RS*) motors.
+/**
+ * @brief 达妙（DM 系列）及兼容 CAN-MIT 协议的灵足（RS 系列）电机实时总线控制器。
+ */
 class DmMotorControl final : public IMotorBus {
  public:
-  static constexpr size_t kMaxFastCanId = 2048;
-  static constexpr size_t kMaxMotorsPerBus = 32;
+  static constexpr size_t kMaxFastCanId = 2048;   ///< 标准 11 位 CAN ID 直接索引上限
+  static constexpr size_t kMaxMotorsPerBus = 32;  ///< 单总线最大支持电机数
 
   explicit DmMotorControl(sockcanpp::CanDriver *hscant_handler,
                           int rt_priority = 75, int tx_cpu = -1, int rx_cpu = -1,
