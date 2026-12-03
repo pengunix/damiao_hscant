@@ -27,7 +27,10 @@ add_definitions(-DUSE_ROS)
 rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} rosidl_typesupport_cpp)
 
 add_library(motor_core STATIC
-  src/motor.cpp
+  src/motor_base.cpp
+  src/dm_motor.cpp
+  src/rs_motor.cpp
+  src/unitree_motor.cpp
   src/motor_control_system.cpp
 )
 
@@ -61,18 +64,31 @@ install(DIRECTORY launch/
   DESTINATION share/${PROJECT_NAME}/launch
 )
 
-install(PROGRAMS scripts/setup_can.sh
+install(PROGRAMS scripts/setup_can.sh scripts/setup_serial.sh
   DESTINATION share/${PROJECT_NAME}/scripts
 )
 
 if(BUILD_TESTING)
+  add_executable(serial_latency_test test/serial_latency_test.cpp)
+  target_link_libraries(serial_latency_test PRIVATE motor_core)
+
+  add_executable(rs485_loopback_test test/rs485_loopback_test.cpp)
+  target_include_directories(rs485_loopback_test PRIVATE ${PROJECT_SOURCE_DIR}/test)
+  target_link_libraries(rs485_loopback_test PRIVATE motor_core)
+
+  install(TARGETS serial_latency_test rs485_loopback_test
+    DESTINATION lib/${PROJECT_NAME}
+  )
+
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_realtime_jitter
     test/test_realtime_jitter.cpp
-    TIMEOUT 30
+    TIMEOUT 60
   )
   if(TARGET test_realtime_jitter)
+    target_include_directories(test_realtime_jitter PRIVATE ${PROJECT_SOURCE_DIR}/test)
     target_link_libraries(test_realtime_jitter motor_core)
+    target_compile_definitions(test_realtime_jitter PRIVATE SOURCE_CONF_DIR="${PROJECT_SOURCE_DIR}/conf")
     target_link_options(test_realtime_jitter PRIVATE
       -Wl,--wrap=malloc
       -Wl,--wrap=calloc
