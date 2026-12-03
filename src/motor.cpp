@@ -1,6 +1,5 @@
 #include "motor.h"
 
-using namespace std::chrono_literals;
 namespace motor {
 
 Limit_param limit_param[Num_Of_Motor] = {
@@ -16,151 +15,222 @@ Limit_param limit_param[Num_Of_Motor] = {
     {12.5, 280, 1, 500, 5},         // DMH3510
     {12.5, 45, 10, 500, 5},         // DMH6215
     {12.5, 45, 10, 500, 5},         // DMG6220
-    {4 * M_PI, 33, 14, 500, 5},     // RS00 DQ50? T17?
+    {4 * M_PI, 33, 14, 500, 5},     // RS00
     {4 * M_PI, 44, 17, 500, 5},     // RS01
     {4 * M_PI, 44, 17, 500, 5},     // RS02
-    {4 * M_PI, 20, 60, 5000, 100},  // RS03 DQ50?
+    {4 * M_PI, 20, 60, 5000, 100},  // RS03
     {4 * M_PI, 15, 120, 5000, 100}, // RS04
-    {4 * M_PI, 50, 5.5, 500, 5},    // RS05 DQ33? T17?
-    {4 * M_PI, 50, 36, 5000, 100},  // RS06 DQ20? T60?
+    {4 * M_PI, 50, 5.5, 500, 5},    // RS05
+    {4 * M_PI, 50, 36, 5000, 100},  // RS06
 };
 
 Motor::Motor(MotorType motor_type, Motor_id Slave_id, Motor_id Master_id)
-    : Master_id(Master_id), Slave_id(Slave_id), motor_type(motor_type) {
-  this->limit_param = motor::limit_param[motor_type];
+    : Master_id(Master_id), Slave_id(Slave_id), motor_type_(motor_type) {
+  this->limit_param_ = motor::limit_param[motor_type];
 
   LOGI("Motor created: Slave ID %u, Master ID %u, Type %d", Slave_id, Master_id,
        motor_type);
   LOGI("limit_param: Q_MAX %.2f, TAU_MAX %.2f, KP_MAX %.2f, KD_MAX %.2f",
-        this->limit_param.Q_MAX, this->limit_param.TAU_MAX,
-        this->limit_param.KP_MAX, this->limit_param.KD_MAX);
+       this->limit_param_.Q_MAX, this->limit_param_.TAU_MAX,
+       this->limit_param_.KP_MAX, this->limit_param_.KD_MAX);
 }
 
-void Motor::receive_data(float q, float dq, float tau) {
-  this->state_q = q;
-  this->state_dq = dq;
-  this->state_tau = tau;
+Motor_Control::Motor_Control(sockcanpp::CanDriver *hscant_handler,
+                             int rt_priority, int tx_cpu, int rx_cpu)
+    : hscant_handler_(hscant_handler),
+      owned_transport_(hscant_handler),
+      transport_(&owned_transport_),
+      rt_priority_(rt_priority),
+      tx_cpu_(tx_cpu),
+      rx_cpu_(rx_cpu) {
+  for (auto &slot : fast_lookup_) {
+    slot.store(nullptr, std::memory_order_relaxed);
+  }
+  start_threads();
 }
 
+Motor_Control::Motor_Control(ICanTransport *transport,
+                             int rt_priority, int tx_cpu, int rx_cpu)
+    : hscant_handler_(nullptr),
+      transport_(transport),
+      rt_priority_(rt_priority),
+      tx_cpu_(tx_cpu),
+      rx_cpu_(rx_cpu) {
+  for (auto &slot : fast_lookup_) {
+    slot.store(nullptr, std::memory_order_relaxed);
+  }
+  start_threads();
+}
 
-Motor_Control::Motor_Control(sockcanpp::CanDriver *hscant_handler)
-    : hscant_handler(hscant_handler) {
-
-  // const std::unordered_map<Motor_id, DmActData>& act_data)
-  //   : act_data(act_data) {
-
-  // for (const auto & item : act_data) {
-  //   Motor *motor =
-  //       new Motor(item.second.motorType, item.second.can_id,
-  //                 item.second.mst_id); // 假设Motor的构造函数不需要参数
-  //   addMotor(motor);
-  // }
-  
-  stop_update_thread_ = false;
-  update_thread = std::thread(&Motor_Control::update_motor, this);
-  recv_thread = std::thread([this]() {
-    while (!stop_update_thread_) {
+void Motor_Control::start_threads() {
+  stop_update_thread_.store(false, std::memory_order_release);
+  update_thread_ = std::thread(&Motor_Control::update_motor, this);
+  recv_thread_ = std::thread([this]() {
+    rx_rt_result_ = motor_rt::configure_thread_rt(
+        {"can_rx", SCHED_FIFO, rt_priority_, rx_cpu_});
+    while (!stop_update_thread_.load(std::memory_order_acquire)) {
       get_motor_data();
     }
   });
 }
 
 Motor_Control::~Motor_Control() {
-  LOGW("Motor_Control Exited");
-  for (const auto &pair : motors) {
-    Motor_id id = pair.first;
-    control_mit(*motors[id], 0, 0, 0, 0, 0);
+  LOGW("Motor_Control Exited (tx_dropped=%lu, tx_err=%lu, rx_err=%lu, unknown_id=%lu)",
+       static_cast<unsigned long>(tx_dropped_count()),
+       static_cast<unsigned long>(tx_error_count()),
+       static_cast<unsigned long>(rx_error_count()),
+       static_cast<unsigned long>(unknown_can_id_count()));
+
+  const size_t n = motor_count_.load(std::memory_order_acquire);
+  for (size_t i = 0; i < n; ++i) {
+    if (motor_list_[i] != nullptr) {
+      control_mit(*motor_list_[i], 0, 0, 0, 0, 0);
+    }
   }
 
-  stop_update_thread_ = true;
-  if (update_thread.joinable()) {
-    update_thread.join();
+  stop_update_thread_.store(true, std::memory_order_release);
+  send_queue_.shutdown();
+
+  if (update_thread_.joinable()) {
+    update_thread_.join();
   }
-  send_queue.shutdown();
+  if (recv_thread_.joinable()) {
+    recv_thread_.join();
+  }
+}
+
+void Motor_Control::register_motor_fast(Motor *motor) noexcept {
+  if (motor == nullptr) {
+    return;
+  }
+  const size_t count = motor_count_.load(std::memory_order_relaxed);
+  bool already_registered = false;
+  for (size_t i = 0; i < count; ++i) {
+    if (motor_list_[i] == motor) {
+      already_registered = true;
+      break;
+    }
+  }
+  if (!already_registered && count < kMaxMotorsPerBus) {
+    motor_list_[count] = motor;
+    motor_count_.store(count + 1, std::memory_order_release);
+  }
+  const Motor_id slave_id = motor->GetSlaveId();
+  const Motor_id master_id = motor->GetMasterId();
+  if (slave_id < kMaxFastCanId) {
+    fast_lookup_[slave_id].store(motor, std::memory_order_release);
+  }
+  if (master_id < kMaxFastCanId) {
+    fast_lookup_[master_id].store(motor, std::memory_order_release);
+  }
+}
+
+Motor *Motor_Control::find_motor_fast(Motor_id id) const noexcept {
+  if (id < kMaxFastCanId) {
+    return fast_lookup_[id].load(std::memory_order_acquire);
+  }
+  const size_t count = motor_count_.load(std::memory_order_acquire);
+  for (size_t i = 0; i < count; ++i) {
+    Motor *m = motor_list_[i];
+    if (m != nullptr && (m->GetSlaveId() == id || m->GetMasterId() == id)) {
+      return m;
+    }
+  }
+  return nullptr;
 }
 
 void Motor_Control::enable() {
-  for (auto &it : motors) {
+  const size_t n = motor_count_.load(std::memory_order_acquire);
+  for (size_t idx = 0; idx < n; ++idx) {
+    Motor *m = motor_list_[idx];
+    if (m == nullptr) continue;
     for (int i = 0; i < 5; i++) {
-      control_cmd(it.second->GetSlaveId(), 0xFC);
-      std::this_thread::sleep_for(500us);
+      control_cmd(m->GetSlaveId(), 0xFC);
+      motor_rt::sleep_relative_ns(500000);
     }
-    std::this_thread::sleep_for(500us);
+    motor_rt::sleep_relative_ns(500000);
   }
 }
 
 void Motor_Control::refresh_motor_status(const Motor &motor) {
-
-
   Can_Send_Frame send_data;
-  uint32_t id = 0x7FF;
-  uint8_t can_low = motor.GetSlaveId() & 0xff;         // id low 8 bit
-  uint8_t can_high = (motor.GetSlaveId() >> 8) & 0xff; // id high 8 bit
-  std::array<uint8_t, 8> data_buf = {can_low, can_high, 0xCC, 0x00,
-                                     0x00,    0x00,     0x00, 0x00};
-  send_data.modify(id, data_buf.data());
-  // serial_->send((uint8_t *)&send_data, sizeof(can_send_frame));
-  send_queue.try_push(send_data);
+  const uint32_t id = 0x7FF;
+  const uint8_t can_low = motor.GetSlaveId() & 0xff;
+  const uint8_t can_high = (motor.GetSlaveId() >> 8) & 0xff;
+  const uint8_t data_buf[8] = {can_low, can_high, 0xCC, 0x00,
+                               0x00,    0x00,     0x00, 0x00};
+  send_data.modify(id, data_buf);
+  if (!send_queue_.try_push(send_data)) {
+    tx_dropped_.fetch_add(1, std::memory_order_relaxed);
+  }
 }
-// TODO(me): 数据包长度不对，发送数据包需要修改
+
 void Motor_Control::refresh_allmotor_status() {
   Can_Send_Frame send_data;
-  uint32_t id = 0x7FF;
-  for (auto &it : motors) {
-    const Motor &motor = *(it.second);
-    uint8_t can_low = motor.GetSlaveId() & 0xff;         // id low 8 bit
-    uint8_t can_high = (motor.GetSlaveId() >> 8) & 0xff; // id high 8 bit
-    std::array<uint8_t, 8> data_buf = {can_low, can_high, 0xCC, 0x00,
-                                       0x00,    0x00,     0x00, 0x00};
-    send_data.modify(id, data_buf.data());
-    // serial_->send((uint8_t *)&send_data, sizeof(can_send_frame));
-    send_queue.try_push(send_data);
+  const uint32_t id = 0x7FF;
+  const size_t n = motor_count_.load(std::memory_order_acquire);
+  for (size_t idx = 0; idx < n; ++idx) {
+    const Motor *motor = motor_list_[idx];
+    if (motor == nullptr) continue;
+    const uint8_t can_low = motor->GetSlaveId() & 0xff;
+    const uint8_t can_high = (motor->GetSlaveId() >> 8) & 0xff;
+    const uint8_t data_buf[8] = {can_low, can_high, 0xCC, 0x00,
+                                 0x00,    0x00,     0x00, 0x00};
+    send_data.modify(id, data_buf);
+    if (!send_queue_.try_push(send_data)) {
+      tx_dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 }
 
 void Motor_Control::disable() {
-  for (auto &it : motors) {
+  const size_t n = motor_count_.load(std::memory_order_acquire);
+  for (size_t idx = 0; idx < n; ++idx) {
+    Motor *m = motor_list_[idx];
+    if (m == nullptr) continue;
     for (int i = 0; i < 10; i++) {
-      control_cmd(it.second->GetSlaveId(), 0xFD);
-      std::this_thread::sleep_for(500us);
+      control_cmd(m->GetSlaveId(), 0xFD);
+      motor_rt::sleep_relative_ns(500000);
     }
   }
 }
 
 void Motor_Control::set_zero_position() {
-  for (auto &it : motors) {
-    control_cmd(it.second->GetSlaveId(), 0xFE);
+  const size_t n = motor_count_.load(std::memory_order_acquire);
+  for (size_t idx = 0; idx < n; ++idx) {
+    Motor *m = motor_list_[idx];
+    if (m != nullptr) {
+      control_cmd(m->GetSlaveId(), 0xFE);
+    }
   }
 }
 
 void Motor_Control::control_mit(Motor &motor, float kp, float kd, float q,
-                                float dq, float tau) {
-  static auto float_to_uint = [](float x, float xmin, float xmax,
-                                 uint8_t bits) -> uint16_t {
-    float span = xmax - xmin;
-    float data_norm = (x - xmin) / span;
-    uint16_t data_uint = data_norm * ((1 << bits) - 1);
-    return data_uint;
+                                float dq, float tau) noexcept {
+  auto float_to_uint = [](float x, float xmin, float xmax,
+                          uint8_t bits) noexcept -> uint16_t {
+    if (x < xmin) x = xmin;
+    if (x > xmax) x = xmax;
+    const float span = xmax - xmin;
+    const float data_norm = (x - xmin) / span;
+    return static_cast<uint16_t>(data_norm * ((1u << bits) - 1u));
   };
-  Can_Send_Frame send_data;
-  Motor_id id = motor.GetSlaveId();
-  if (motors.find(id) == motors.end()) {
-    LOGE("[motor] Cant find motor with given id");
-    return;
-    // throw std::runtime_error("Motor_Control id not found");
-  }
-  auto &m = motors[id];
-  Limit_param limit_param_cmd = m->get_limit_param();
-  uint16_t kp_uint = float_to_uint(kp, 0, limit_param_cmd.KP_MAX, 12);
-  uint16_t kd_uint = float_to_uint(kd, 0, limit_param_cmd.KD_MAX, 12);
-  uint16_t q_uint =
-      float_to_uint(q, -limit_param_cmd.Q_MAX, limit_param_cmd.Q_MAX, 16);
-  uint16_t dq_uint =
-      float_to_uint(dq, -limit_param_cmd.DQ_MAX, limit_param_cmd.DQ_MAX, 12);
-  uint16_t tau_uint =
-      float_to_uint(tau, -limit_param_cmd.TAU_MAX, limit_param_cmd.TAU_MAX, 12);
 
-  std::array<uint8_t, 8> data_buf{};
+  const Motor_id id = motor.GetSlaveId();
+  Motor *m = find_motor_fast(id);
+  if (m == nullptr) {
+    unknown_can_id_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+
+  const Limit_param &lp = m->get_limit_param();
+  const uint16_t kp_uint = float_to_uint(kp, 0.0f, lp.KP_MAX, 12);
+  const uint16_t kd_uint = float_to_uint(kd, 0.0f, lp.KD_MAX, 12);
+  const uint16_t q_uint = float_to_uint(q, -lp.Q_MAX, lp.Q_MAX, 16);
+  const uint16_t dq_uint = float_to_uint(dq, -lp.DQ_MAX, lp.DQ_MAX, 12);
+  const uint16_t tau_uint = float_to_uint(tau, -lp.TAU_MAX, lp.TAU_MAX, 12);
+
+  uint8_t data_buf[8];
   data_buf[0] = (q_uint >> 8) & 0xff;
   data_buf[1] = q_uint & 0xff;
   data_buf[2] = dq_uint >> 4;
@@ -170,55 +240,64 @@ void Motor_Control::control_mit(Motor &motor, float kp, float kd, float q,
   data_buf[6] = ((kd_uint & 0xf) << 4) | ((tau_uint >> 8) & 0xf);
   data_buf[7] = tau_uint & 0xff;
 
-  send_data.modify(id, data_buf.data());
-  // serial_->send((uint8_t *)&send_data, sizeof(can_send_frame));
-  send_queue.try_push(send_data);
+  Can_Send_Frame send_data;
+  send_data.modify(id, data_buf);
+  if (!send_queue_.try_push(send_data)) {
+    tx_dropped_.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
-void Motor_Control::control_pos_vel(Motor &DM_Motor, float pos, float vel) {
-  Can_Send_Frame send_data;
+void Motor_Control::control_pos_vel(Motor &DM_Motor, float pos, float vel) noexcept {
   Motor_id id = DM_Motor.GetSlaveId();
-  if (motors.find(id) == motors.end()) {
-    LOGE("[motor] Cant find motor with given id");
+  if (find_motor_fast(id) == nullptr) {
+    unknown_can_id_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  std::array<uint8_t, 8> data_buf{};
-  memcpy(data_buf.data(), &pos, sizeof(float));
-  memcpy(data_buf.data() + 4, &vel, sizeof(float));
+  uint8_t data_buf[8]{};
+  std::memcpy(data_buf, &pos, sizeof(float));
+  std::memcpy(data_buf + 4, &vel, sizeof(float));
   id += POS_MODE;
-  send_data.modify(id, data_buf.data());
-  send_queue.try_push(send_data);
+
+  Can_Send_Frame send_data;
+  send_data.modify(id, data_buf);
+  if (!send_queue_.try_push(send_data)) {
+    tx_dropped_.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
-void Motor_Control::control_vel(Motor &DM_Motor, float vel) {
-  Can_Send_Frame send_data;
+void Motor_Control::control_vel(Motor &DM_Motor, float vel) noexcept {
   Motor_id id = DM_Motor.GetSlaveId();
-  if (motors.find(id) == motors.end()) {
-    LOGE("[motor] Cant find motor with given id");
+  if (find_motor_fast(id) == nullptr) {
+    unknown_can_id_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  std::array<uint8_t, 8> data_buf = {0};
-  memcpy(data_buf.data(), &vel, sizeof(float));
-  id = id + SPEED_MODE;
-  send_data.modify(id, data_buf.data());
-  // serial_->send((uint8_t *)&send_data, sizeof(can_send_frame));
-  send_queue.try_push(send_data);
+  uint8_t data_buf[8]{};
+  std::memcpy(data_buf, &vel, sizeof(float));
+  id += SPEED_MODE;
+
+  Can_Send_Frame send_data;
+  send_data.modify(id, data_buf);
+  if (!send_queue_.try_push(send_data)) {
+    tx_dropped_.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void Motor_Control::addMotor(
     std::initializer_list<std::shared_ptr<Motor>> Motor_list) {
   for (const auto &motor : Motor_list) {
-    motors.insert({motor->GetSlaveId(), motor});
-    motors.insert({motor->GetMasterId(), motor});
+    motors_.insert({motor->GetSlaveId(), motor});
+    motors_.insert({motor->GetMasterId(), motor});
+    register_motor_fast(motor.get());
   }
   disable();
 }
 
 void Motor_Control::addMotor(
-    std::vector<std::shared_ptr<Motor>> Motor_list) {
+    const std::vector<std::shared_ptr<Motor>> &Motor_list) {
   for (const auto &motor : Motor_list) {
-    motors.insert({motor->GetSlaveId(), motor});
-    motors.insert({motor->GetMasterId(), motor});
+    motors_.insert({motor->GetSlaveId(), motor});
+    motors_.insert({motor->GetMasterId(), motor});
+    register_motor_fast(motor.get());
   }
   disable();
 }
@@ -228,169 +307,116 @@ void Motor_Control::changeMotorLimit(Motor &DM_Motor, float P_MAX, float Q_MAX,
   limit_param[DM_Motor.GetMotorType()] = {P_MAX, Q_MAX, T_MAX};
 }
 
-void Motor_Control::control_cmd(Motor_id id, uint8_t cmd) {
-  std::array<uint8_t, 8> data_buf = {0xff, 0xff, 0xff, 0xff,
-                                     0xff, 0xff, 0xff, cmd};
-  // Can_Send_Frame send_data;
-  // send_data.modify(id, data_buf.data());
-  // serial_->send((uint8_t *)&send_data, sizeof(can_send_frame));
-  // send_queue.try_push(send_data);
-  // hscant_handler->send_frame(send_data.canId, send_data.data, 8);
-  struct can_frame can_frame {};
-  can_frame.can_id = id;
-  can_frame.can_dlc = 8;
-  std::copy(data_buf.begin(), data_buf.end(), can_frame.data);
-  hscant_handler->sendMessage(sockcanpp::CanMessage(can_frame));
-
+void Motor_Control::control_cmd(Motor_id id, uint8_t cmd) noexcept {
+  struct can_frame frame {};
+  frame.can_id = id;
+  frame.can_dlc = 8;
+  std::memset(frame.data, 0xff, 7);
+  frame.data[7] = cmd;
+  if (transport_ != nullptr) {
+    if (!transport_->send_frame(frame)) {
+      tx_send_errors_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
 }
 
-// 所有发送数据集中在这里，不阻塞主线程
 void Motor_Control::update_motor() {
-  while (!stop_update_thread_ || !send_queue.empty()) {
+  tx_rt_result_ = motor_rt::configure_thread_rt(
+      {"can_tx", SCHED_FIFO, rt_priority_, tx_cpu_});
+
+  while (!stop_update_thread_.load(std::memory_order_acquire) ||
+         !send_queue_.empty()) {
     Can_Send_Frame frame;
-    if (send_queue.pop(frame)) {
-      // define in linux/can.h
+    if (send_queue_.pop_wait(frame, 20)) {
       struct can_frame can_frame {};
       can_frame.can_id = frame.canId;
       can_frame.can_dlc = 8;
-      std::copy(frame.data, frame.data + 8, can_frame.data);
-      auto msg = sockcanpp::CanMessage(can_frame);
-      hscant_handler->sendMessage(msg);
-      std::this_thread::sleep_for(800us);
+      std::memcpy(can_frame.data, frame.data, 8);
+      if (transport_ != nullptr) {
+        if (!transport_->send_frame(can_frame)) {
+          tx_send_errors_.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      motor_rt::sleep_relative_ns(800000);  // 800 us pacing
     }
   }
 }
 
 void Motor_Control::write() {
-  for (const auto &m : act_data) {
-    int motor_id = m.first; // can_id
-    if (motors.find(motor_id) == motors.end()) {
+  for (const auto &m : act_data_) {
+    Motor *it = find_motor_fast(static_cast<Motor_id>(m.first));
+    if (it != nullptr) {
+      control_mit(*it, static_cast<float>(m.second.kp),
+                  static_cast<float>(m.second.kd),
+                  static_cast<float>(m.second.cmd_pos),
+                  static_cast<float>(m.second.cmd_vel),
+                  static_cast<float>(m.second.cmd_effort));
     }
-    auto &it = motors[motor_id];
-
-    control_mit(*it, m.second.kp, m.second.kd, m.second.cmd_pos,
-                m.second.cmd_vel, m.second.cmd_effort);
   }
 }
 
 void Motor_Control::read() {
-  for (auto &m : act_data) {
-    int motor_id = m.first; // can_id
-    if (motors.find(motor_id) == motors.end()) {
+  for (auto &m : act_data_) {
+    Motor *it = find_motor_fast(static_cast<Motor_id>(m.first));
+    if (it != nullptr) {
+      float q = 0.0f, dq = 0.0f, tau = 0.0f;
+      it->get_state(q, dq, tau);
+      m.second.pos = q;
+      m.second.vel = dq;
+      m.second.effort = tau;
     }
-    auto &it = motors[motor_id];
-
-    m.second.pos = it->Get_Position();
-    m.second.vel = it->Get_Velocity();
-    m.second.effort = it->Get_tau();
   }
 }
 
-void Motor_Control::get_motor_data() {
-  // if (!hscant_handler->recv_frame(receive_data_t.canId, receive_data_t.canData, 8)) {
-    // return;
-  // }
-  if (!hscant_handler->waitForMessages(1ms)) {
+void Motor_Control::process_rx_frame(const struct can_frame &frame) noexcept {
+  if ((frame.can_id & CAN_ERR_FLAG) != 0u) {
+    rx_error_frames_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
 
-  Can_Receive_Frame receive_data_t;
-  const auto msg = hscant_handler->readMessage();
-  receive_data_t.canId = msg.getCanId();
-  auto frame_data = msg.getFrameData();
-  std::copy(frame_data.begin(), frame_data.end(), receive_data_t.canData);
-  // TODO(me): 这里需要处理错误信息
-  const auto hasBusError = msg.hasBusError();
-  const auto hasBusOffError = msg.hasBusOffError();
-  const auto hasControllerProblem = msg.hasControllerProblem();
-  const auto hasControllerRestarted = msg.hasControllerRestarted();
-  const auto hasErrorCounter = msg.hasErrorCounter();
-  const auto hasLostArbitration = msg.hasLostArbitration();
-  const auto hasProtocolViolation = msg.hasProtocolViolation();
-  const auto hasTransceiverStatus = msg.hasTransceiverStatus();
-  const auto missingAckOnTransmit = msg.missingAckOnTransmit();
-  const auto isTxTimeout = msg.isTxTimeout();
-  const auto controllerError = msg.getControllerError();
-  const auto protocolError = msg.getProtocolError();
-  const auto transceiverError = msg.getTransceiverError();
-  const auto txErrorCounter = msg.getTxErrorCounter();
-  const auto rxErrorCounter = msg.getRxErrorCounter();
-  const auto arbitrationLostInBit = msg.arbitrationLostInBit();
-  // print detailed error info
-  if (hasBusError) {
-    LOGW("  %s: Bus Error", hscant_handler->getCanInterface().c_str());
-    return;
-  }
-  if (hasBusOffError) {
-    LOGW("  %s: Bus Off Error", hscant_handler->getCanInterface().c_str());
-    return;
-  } 
-  if (hasControllerProblem) {
-    LOGW("  %s: Controller Problem",  hscant_handler->getCanInterface().c_str());
-    return;
-  }
-  if (hasControllerRestarted) {
-    LOGW("  %s: Controller Restarted", hscant_handler->getCanInterface().c_str() );
-    return;
-  }
-  if (hasErrorCounter) {
-    LOGW("  %s: Error Counter - TX: %lu, RX: %lu", hscant_handler->getCanInterface().c_str(), txErrorCounter, rxErrorCounter);
-    return;
-  }
-  if (hasLostArbitration) {
-    LOGW("  %s: Lost Arbitration at Bit: %u", hscant_handler->getCanInterface().c_str(), arbitrationLostInBit);
-    return;
-  }
-  if (hasProtocolViolation) { 
-    LOGW("  %s: Protocol Violation", hscant_handler->getCanInterface().c_str());
-    return;
-    // check protocolError for more details
-  }
-  if (hasTransceiverStatus) {
-    LOGW("  %s: Transceiver Status Error", hscant_handler->getCanInterface().c_str());
-    return;
-    // check transceiverError for more details
-  }
-  if (missingAckOnTransmit) {
-    // LOGW("  %s: Missing Acknowledgment on Transmit", hscant_handler->getCanInterface().c_str());
-    printf("\r %s: Missing Acknowledgment on Transmit", hscant_handler->getCanInterface().c_str());
-    return;
-  }
-  if (isTxTimeout) {
-    LOGW("  %s: Transmission Timeout", hscant_handler->getCanInterface().c_str());
+  const Motor_id can_id = frame.can_id & CAN_ERR_MASK;
+  Motor *m = find_motor_fast(can_id);
+  if (m == nullptr) {
+    unknown_can_id_.fetch_add(1, std::memory_order_relaxed);
     return;
   }
 
-
-  static auto uint_to_float = [](uint16_t x, float xmin, float xmax,
-                                  uint8_t bits) -> float {
-    float span = xmax - xmin;
-    float data_norm = float(x) / ((1 << bits) - 1);
-    float data = data_norm * span + xmin;
-    return data;
+  auto uint_to_float = [](uint16_t x, float xmin, float xmax,
+                          uint8_t bits) noexcept -> float {
+    const float span = xmax - xmin;
+    const float data_norm = static_cast<float>(x) / ((1u << bits) - 1u);
+    return data_norm * span + xmin;
   };
 
-  auto &data = receive_data_t.canData;
+  const uint8_t *data = frame.data;
+  const uint16_t q_uint = (static_cast<uint16_t>(data[1]) << 8) | data[2];
+  const uint16_t dq_uint = (static_cast<uint16_t>(data[3]) << 4) | (data[4] >> 4);
+  const uint16_t tau_uint = (static_cast<uint16_t>(data[4] & 0xf) << 8) | data[5];
 
-  uint16_t q_uint = (uint16_t(data[1]) << 8) | data[2];
-  uint16_t dq_uint = (uint16_t(data[3]) << 4) | (data[4] >> 4);
-  uint16_t tau_uint = (uint16_t(data[4] & 0xf) << 8) | data[5];
+  const Limit_param &lp = m->get_limit_param();
+  const float receive_q = uint_to_float(q_uint, -lp.Q_MAX, lp.Q_MAX, 16);
+  const float receive_dq = uint_to_float(dq_uint, -lp.DQ_MAX, lp.DQ_MAX, 12);
+  const float receive_tau = uint_to_float(tau_uint, -lp.TAU_MAX, lp.TAU_MAX, 12);
 
-  if (motors.find(receive_data_t.canId) == motors.end()) {
-    LOGW("[motor] Cant find motor by id: %X", receive_data_t.canId);
-    return;
-  }
-  auto m = motors[receive_data_t.canId];
-  Limit_param limit_param_receive = m->get_limit_param();
-  float receive_q = uint_to_float(q_uint, -limit_param_receive.Q_MAX,
-                                  limit_param_receive.Q_MAX, 16);
-  float receive_dq = uint_to_float(dq_uint, -limit_param_receive.DQ_MAX,
-                                    limit_param_receive.DQ_MAX, 12);
-  float receive_tau = uint_to_float(tau_uint, -limit_param_receive.TAU_MAX,
-                                    limit_param_receive.TAU_MAX, 12);
-
-  // std::cout << receive_data_t.canId << " " << receive_q << std::endl;
   m->receive_data(receive_q, receive_dq, receive_tau);
 }
 
-} // namespace motor
+void Motor_Control::get_motor_data() {
+  if (transport_ == nullptr) {
+    return;
+  }
+
+  struct can_frame frame {};
+  if (transport_->wait_and_read_frame(frame, 1) <= 0) {
+    return;
+  }
+  process_rx_frame(frame);
+
+  // Drain any additional buffered frames without blocking
+  while (!stop_update_thread_.load(std::memory_order_relaxed) &&
+         transport_->read_frame_nonblocking(frame) == 1) {
+    process_rx_frame(frame);
+  }
+}
+
+}  // namespace motor

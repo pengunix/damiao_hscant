@@ -1,26 +1,27 @@
 #ifndef MOTOR_H
-#define MOTOR_H 
+#define MOTOR_H
 
 #include <CanDriver.hpp>
+#include "rt_utils.hpp"
 
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <unistd.h>
-#include <functional>
 #include <initializer_list>
-#include <mutex>
-#include <queue>
-#include <thread>
-#include <unordered_map>
-#include <utility>
-#include <variant>
-#include <vector>
 #include <linux/can.h>
-#include <chrono>
+#include <linux/can/error.h>
+#include <memory>
+#include <poll.h>
+#include <semaphore.h>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
 
 #define POS_MODE 0x100
 #define SPEED_MODE 0x200
@@ -35,18 +36,11 @@
 #define LOGW(...) RCLCPP_WARN(rclcpp::get_logger("motor"), __VA_ARGS__)
 #define LOGE(...) RCLCPP_ERROR(rclcpp::get_logger("motor"), __VA_ARGS__)
 #else
-#define LOGD(...)                                                              \
-  printf(__VA_ARGS__);                                                         \
-  printf("\n")
-#define LOGI(...)                                                              \
-  printf(__VA_ARGS__);                                                         \
-  printf("\n")
-#define LOGW(...)                                                              \
-  printf(__VA_ARGS__);                                                         \
-  printf("\n")
-#define LOGE(...)                                                              \
-  printf(__VA_ARGS__);                                                         \
-  printf("\n")
+#include <cstdio>
+#define LOGD(...) do { printf(__VA_ARGS__); printf("\n"); } while (0)
+#define LOGI(...) do { printf(__VA_ARGS__); printf("\n"); } while (0)
+#define LOGW(...) do { printf(__VA_ARGS__); printf("\n"); } while (0)
+#define LOGE(...) do { printf(__VA_ARGS__); printf("\n"); } while (0)
 #endif
 
 namespace motor {
@@ -93,7 +87,7 @@ typedef struct {
   uint8_t canRtr : 1;      // 0: 数据帧 1: 远程帧
   uint32_t canId;          // 电机反馈的ID
   uint8_t canData[8];
-  uint8_t frameEnd;  // 帧尾
+  uint8_t frameEnd;
 } Can_Receive_Frame;
 
 typedef struct {
@@ -110,16 +104,16 @@ typedef struct {
   uint8_t idAcc = 0;
   uint8_t dataAcc = 0;
   uint8_t data[8] = {0};
-  uint8_t crc = 0;  // 未解析，任意值
+  uint8_t crc = 0;
 
-  void modify(const Motor_id id, const uint8_t *send_data) {
+  void modify(const Motor_id id, const uint8_t *send_data) noexcept {
     canId = id;
-    std::copy(send_data, send_data + 8, data);
+    std::memcpy(data, send_data, 8);
   }
-
 } Can_Send_Frame;
 
 #pragma pack()
+
 typedef struct {
   float Q_MAX;
   float DQ_MAX;
@@ -128,7 +122,6 @@ typedef struct {
   float KD_MAX;
 } Limit_param;
 
-//电机PMAX DQMAX TAUMAX参数
 extern Limit_param limit_param[Num_Of_Motor];
 
 struct ActData {
@@ -143,128 +136,295 @@ struct ActData {
 
 class Motor {
  private:
-  /* data */
   Motor_id Master_id;
   Motor_id Slave_id;
-  float state_q = 0;
-  float state_dq = 0;
-  float state_tau = 0;
-  Limit_param limit_param{};
-  MotorType motor_type;
-
-  union ValueUnion {
-    float floatValue;
-    uint32_t uint32Value;
-  };
-
-  struct ValueType {
-    ValueUnion value;
-    bool isFloat;
-  };
-
-  std::unordered_map<uint32_t, ValueType> param_map;
+  // Lock-free seqlock for tear-free (q, dq, tau) snapshots between RX and RT control threads.
+  mutable std::atomic<uint32_t> state_seq_{0};
+  std::atomic<float> state_q_{0.0f};
+  std::atomic<float> state_dq_{0.0f};
+  std::atomic<float> state_tau_{0.0f};
+  Limit_param limit_param_{};
+  MotorType motor_type_;
 
  public:
   Motor(MotorType motor_type, Motor_id Slave_id, Motor_id Master_id);
-  void receive_data(float q, float dq, float tau);
-  MotorType GetMotorType() const { return this->motor_type; }
-  Motor_id GetMasterId() const { return this->Master_id; }
-  Motor_id GetSlaveId() const { return this->Slave_id; }
-  float Get_Position() const { return this->state_q; }
-  float Get_Velocity() const { return this->state_dq; }
-  float Get_tau() const { return this->state_tau; }
-  Limit_param get_limit_param() { return limit_param; }
+
+  void receive_data(float q, float dq, float tau) noexcept {
+    const uint32_t s = state_seq_.load(std::memory_order_relaxed);
+    state_seq_.store(s + 1, std::memory_order_release);
+    state_q_.store(q, std::memory_order_relaxed);
+    state_dq_.store(dq, std::memory_order_relaxed);
+    state_tau_.store(tau, std::memory_order_relaxed);
+    state_seq_.store(s + 2, std::memory_order_release);
+  }
+
+  void get_state(float &q, float &dq, float &tau) const noexcept {
+    for (;;) {
+      const uint32_t s1 = state_seq_.load(std::memory_order_acquire);
+      if ((s1 & 1u) != 0u) {
+        continue;
+      }
+      const float lq = state_q_.load(std::memory_order_relaxed);
+      const float ldq = state_dq_.load(std::memory_order_relaxed);
+      const float ltau = state_tau_.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      const uint32_t s2 = state_seq_.load(std::memory_order_relaxed);
+      if (s1 == s2) {
+        q = lq;
+        dq = ldq;
+        tau = ltau;
+        return;
+      }
+    }
+  }
+
+  MotorType GetMotorType() const noexcept { return this->motor_type_; }
+  Motor_id GetMasterId() const noexcept { return this->Master_id; }
+  Motor_id GetSlaveId() const noexcept { return this->Slave_id; }
+  float Get_Position() const noexcept { return state_q_.load(std::memory_order_relaxed); }
+  float Get_Velocity() const noexcept { return state_dq_.load(std::memory_order_relaxed); }
+  float Get_tau() const noexcept { return state_tau_.load(std::memory_order_relaxed); }
+  const Limit_param &get_limit_param() const noexcept { return limit_param_; }
 };
 
-// TODO(me): 实现电机意外断开连接的自动恢复机制
-// TODO(me): 可以试试链表实现的无锁队列
-template <typename T>
-class Queue {
+// Zero-allocation lock-free bounded MPMC ring buffer with POSIX semaphore wakeup.
+template <typename T, size_t Capacity = 256>
+class FixedRingBuffer {
+  static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be a power of 2");
+
  private:
-  mutable std::mutex mutex_;
-  std::queue<T> queue_;
-  std::condition_variable cond_;
-  bool shutdown_;
+  struct Cell {
+    std::atomic<size_t> seq{0};
+    T data{};
+  };
+
+  std::array<Cell, Capacity> buffer_{};
+  std::atomic<size_t> enqueue_pos_{0};
+  std::atomic<size_t> dequeue_pos_{0};
+  std::atomic<bool> shutdown_{false};
+  sem_t sem_{};
 
  public:
-  Queue() : shutdown_(false){};
-  ~Queue() = default;
+  FixedRingBuffer() noexcept {
+    for (size_t i = 0; i < Capacity; ++i) {
+      buffer_[i].seq.store(i, std::memory_order_relaxed);
+    }
+    sem_init(&sem_, 0, 0);
+  }
 
-  Queue(const Queue &) = delete;
-  Queue &operator=(const Queue &) = delete;
+  ~FixedRingBuffer() noexcept { sem_destroy(&sem_); }
 
-  bool try_push(T value) {
-    std::lock_guard<std::mutex> lock(mutex_);
+  FixedRingBuffer(const FixedRingBuffer &) = delete;
+  FixedRingBuffer &operator=(const FixedRingBuffer &) = delete;
 
-    if (shutdown_) {
+  bool try_push(const T &value) noexcept {
+    if (shutdown_.load(std::memory_order_acquire)) {
       return false;
     }
 
-    if (queue_.size() > 100) {
-      LOGW("Queue size exceeded 100, dropping data");
-      return false;
+    Cell *cell = nullptr;
+    size_t pos = enqueue_pos_.load(std::memory_order_relaxed);
+    for (;;) {
+      cell = &buffer_[pos & (Capacity - 1)];
+      const size_t seq = cell->seq.load(std::memory_order_acquire);
+      const intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
+      if (diff == 0) {
+        if (enqueue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+          break;
+        }
+      } else if (diff < 0) {
+        return false;  // Full
+      } else {
+        pos = enqueue_pos_.load(std::memory_order_relaxed);
+      }
     }
 
-    queue_.push(std::move(value));
-    cond_.notify_one();
+    cell->data = value;
+    cell->seq.store(pos + 1, std::memory_order_release);
+    sem_post(&sem_);
     return true;
-  };
-  bool try_pop(T &value) {
-    std::lock_guard<std::mutex> lock(mutex_);
+  }
 
-    if (queue_.empty() || shutdown_) {
+  bool try_pop(T &value) noexcept {
+    Cell *cell = nullptr;
+    size_t pos = dequeue_pos_.load(std::memory_order_relaxed);
+    for (;;) {
+      cell = &buffer_[pos & (Capacity - 1)];
+      const size_t seq = cell->seq.load(std::memory_order_acquire);
+      const intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1);
+      if (diff == 0) {
+        if (dequeue_pos_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+          break;
+        }
+      } else if (diff < 0) {
+        return false;  // Empty
+      } else {
+        pos = dequeue_pos_.load(std::memory_order_relaxed);
+      }
+    }
+
+    value = cell->data;
+    cell->seq.store(pos + Capacity, std::memory_order_release);
+    return true;
+  }
+
+  bool pop_wait(T &value, int timeout_ms) noexcept {
+    if (try_pop(value)) {
+      return true;
+    }
+    if (shutdown_.load(std::memory_order_acquire)) {
       return false;
     }
 
-    value = std::move(queue_.front());
-    queue_.pop();
-    return true;
-  };
+    struct timespec abs_ts {};
+    clock_gettime(CLOCK_MONOTONIC, &abs_ts);
+    motor_rt::timespec_add_ns(abs_ts, static_cast<int64_t>(timeout_ms) * 1000000LL);
 
-  bool pop(T &value) {
-    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+      if (shutdown_.load(std::memory_order_acquire)) {
+        return try_pop(value);
+      }
+      int rc = 0;
+      do {
+        rc = sem_clockwait(&sem_, CLOCK_MONOTONIC, &abs_ts);
+      } while (rc == -1 && errno == EINTR);
 
-    cond_.wait(lock, [this]() { return !queue_.empty() || shutdown_; });
+      if (try_pop(value)) {
+        return true;
+      }
+      if (rc == -1 && errno == ETIMEDOUT) {
+        return false;
+      }
+    }
+  }
 
-    if (shutdown_ && queue_.empty()) {
+  bool empty() const noexcept {
+    const size_t enq = enqueue_pos_.load(std::memory_order_acquire);
+    const size_t deq = dequeue_pos_.load(std::memory_order_acquire);
+    return enq == deq;
+  }
+
+  size_t size() const noexcept {
+    const size_t enq = enqueue_pos_.load(std::memory_order_acquire);
+    const size_t deq = dequeue_pos_.load(std::memory_order_acquire);
+    return (enq >= deq) ? (enq - deq) : 0;
+  }
+
+  void shutdown() noexcept {
+    shutdown_.store(true, std::memory_order_release);
+    sem_post(&sem_);
+  }
+
+  bool is_shutdown() const noexcept {
+    return shutdown_.load(std::memory_order_acquire);
+  }
+};
+
+// Abstract low-level CAN frame transport so RT path avoids libsockcanpp heap allocations
+// and remains unit-testable without physical CAN hardware.
+class ICanTransport {
+ public:
+  virtual ~ICanTransport() = default;
+  virtual bool send_frame(const struct can_frame &frame) noexcept = 0;
+  virtual int wait_and_read_frame(struct can_frame &frame, int timeout_ms) noexcept = 0;
+  virtual int read_frame_nonblocking(struct can_frame &frame) noexcept = 0;
+  virtual const char *interface_name() const noexcept = 0;
+};
+
+// Direct SocketCAN transport using the fd owned by sockcanpp::CanDriver.
+// Zero heap allocations, zero exceptions, zero std::string on TX/RX paths.
+class SocketCanTransport final : public ICanTransport {
+ public:
+  SocketCanTransport() noexcept = default;
+  explicit SocketCanTransport(sockcanpp::CanDriver *driver) noexcept { attach(driver); }
+
+  void attach(sockcanpp::CanDriver *driver) noexcept {
+    if (driver == nullptr) {
+      fd_ = -1;
+      iface_name_[0] = '\0';
+      return;
+    }
+    fd_ = driver->getSocketFd();
+    const std::string iface = driver->getCanInterface();
+    const size_t len = std::min(iface.size(), sizeof(iface_name_) - 1);
+    std::memcpy(iface_name_, iface.data(), len);
+    iface_name_[len] = '\0';
+  }
+
+  bool send_frame(const struct can_frame &frame) noexcept override {
+    if (fd_ < 0) {
       return false;
     }
+    for (;;) {
+      const ssize_t n = ::write(fd_, &frame, sizeof(frame));
+      if (n == static_cast<ssize_t>(sizeof(frame))) {
+        return true;
+      }
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+  }
 
-    value = std::move(queue_.front());
-    queue_.pop();
-    return true;
-  };
-  size_t size() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return queue_.size();
-  };
-  bool empty() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return queue_.empty();
-  };
-  void clear() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    while (!queue_.empty()) {
-      queue_.pop();
+  int wait_and_read_frame(struct can_frame &frame, int timeout_ms) noexcept override {
+    if (fd_ < 0) {
+      return -1;
     }
-  };
-  void shutdown() {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      shutdown_ = true;
+    struct pollfd pfd {};
+    pfd.fd = fd_;
+    pfd.events = POLLIN;
+    int rc = 0;
+    do {
+      rc = ::poll(&pfd, 1, timeout_ms);
+    } while (rc == -1 && errno == EINTR);
+
+    if (rc < 0) {
+      return -1;
     }
-    cond_.notify_all();
-  };
-  bool is_shutdown() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return shutdown_;
-  };
+    if (rc == 0 || (pfd.revents & POLLIN) == 0) {
+      return 0;
+    }
+    return read_frame_nonblocking(frame);
+  }
+
+  int read_frame_nonblocking(struct can_frame &frame) noexcept override {
+    if (fd_ < 0) {
+      return -1;
+    }
+    for (;;) {
+      const ssize_t n = ::read(fd_, &frame, sizeof(frame));
+      if (n == static_cast<ssize_t>(sizeof(frame))) {
+        return 1;
+      }
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return 0;
+      }
+      return -1;
+    }
+  }
+
+  const char *interface_name() const noexcept override { return iface_name_; }
+
+ private:
+  int fd_{-1};
+  char iface_name_[32]{};
 };
 
 class Motor_Control {
  public:
-  Motor_Control(sockcanpp::CanDriver *hscant_handler);
+  static constexpr size_t kMaxFastCanId = 2048;
+  static constexpr size_t kMaxMotorsPerBus = 32;
+
+  explicit Motor_Control(sockcanpp::CanDriver *hscant_handler,
+                         int rt_priority = 75, int tx_cpu = -1, int rx_cpu = -1);
+  explicit Motor_Control(ICanTransport *transport,
+                         int rt_priority = 75, int tx_cpu = -1, int rx_cpu = -1);
   ~Motor_Control();
+
   void get_motor_data();
   void enable();
   void write();
@@ -274,55 +434,68 @@ class Motor_Control {
   void disable();
   void set_zero_position();
   void control_mit(Motor &DM_Motor, float kp, float kd, float q, float dq,
-                   float tau);
-  void control_pos_vel(Motor &DM_Motor, float pos, float vel);
-  void control_vel(Motor &DM_Motor, float vel);
-  void receive();
+                   float tau) noexcept;
+  void control_pos_vel(Motor &DM_Motor, float pos, float vel) noexcept;
+  void control_vel(Motor &DM_Motor, float vel) noexcept;
   void addMotor(std::initializer_list<std::shared_ptr<Motor>> Motor_list);
-  void addMotor(std::vector<std::shared_ptr<Motor>> Motor_list);
+  void addMotor(const std::vector<std::shared_ptr<Motor>> &Motor_list);
   static void changeMotorLimit(Motor &DM_Motor, float P_MAX, float Q_MAX,
                                float T_MAX);
 
+  uint64_t tx_dropped_count() const noexcept { return tx_dropped_.load(std::memory_order_relaxed); }
+  uint64_t tx_error_count() const noexcept { return tx_send_errors_.load(std::memory_order_relaxed); }
+  uint64_t rx_error_count() const noexcept { return rx_error_frames_.load(std::memory_order_relaxed); }
+  uint64_t unknown_can_id_count() const noexcept { return unknown_can_id_.load(std::memory_order_relaxed); }
+  motor_rt::RtSetupResult tx_rt_result() const noexcept { return tx_rt_result_; }
+  motor_rt::RtSetupResult rx_rt_result() const noexcept { return rx_rt_result_; }
+
  private:
-  void control_cmd(Motor_id id, uint8_t cmd);
+  void start_threads();
+  void control_cmd(Motor_id id, uint8_t cmd) noexcept;
   void update_motor();
+  void process_rx_frame(const struct can_frame &frame) noexcept;
+  void register_motor_fast(Motor *motor) noexcept;
+  Motor *find_motor_fast(Motor_id id) const noexcept;
 
-  static bool is_in_ranges(int number) {
-    return (7 <= number && number <= 10) || (13 <= number && number <= 16) ||
-           (35 <= number && number <= 36);
-  }
-
-  static uint32_t float_to_uint32(float value) {
-    return static_cast<uint32_t>(value);
-  }
-
-  static float uint32_to_float(uint32_t value) {
-    return static_cast<float>(value);
-  }
-
-  static float uint8_to_float(const uint8_t data[4]) {
+  static float uint8_to_float(const uint8_t data[4]) noexcept {
     uint32_t combined = (static_cast<uint32_t>(data[3]) << 24) |
                         (static_cast<uint32_t>(data[2]) << 16) |
                         (static_cast<uint32_t>(data[1]) << 8) |
                         static_cast<uint32_t>(data[0]);
     float result;
-    memcpy(&result, &combined, sizeof(result));
+    std::memcpy(&result, &combined, sizeof(result));
     return result;
   }
-  std::thread update_thread;
-  std::thread recv_thread;
-  std::atomic<bool> stop_update_thread_;
 
-  std::unordered_map<Motor_id, std::shared_ptr<Motor>> motors;
-  sockcanpp::CanDriver *hscant_handler;
-  Queue<Can_Send_Frame> send_queue;
+  sockcanpp::CanDriver *hscant_handler_{nullptr};
+  SocketCanTransport owned_transport_{};
+  ICanTransport *transport_{nullptr};
 
-  // ! 似乎是一个由用户维护的数据，用于集中管理单个串口的多个电机
-  // ! 配套的api有MotorContorl构造函数、write、read函数
-  // TODO(me): 暂时不用像这样暴露整个数据，后续修改
-  std::unordered_map<Motor_id, ActData> act_data;
+  int rt_priority_{75};
+  int tx_cpu_{-1};
+  int rx_cpu_{-1};
+  motor_rt::RtSetupResult tx_rt_result_{};
+  motor_rt::RtSetupResult rx_rt_result_{};
+
+  std::thread update_thread_;
+  std::thread recv_thread_;
+  std::atomic<bool> stop_update_thread_{false};
+
+  std::unordered_map<Motor_id, std::shared_ptr<Motor>> motors_;
+  std::array<std::atomic<Motor *>, kMaxFastCanId> fast_lookup_{};
+  std::array<Motor *, kMaxMotorsPerBus> motor_list_{};
+  std::atomic<size_t> motor_count_{0};
+
+  FixedRingBuffer<Can_Send_Frame, 256> send_queue_;
+
+  std::atomic<uint64_t> tx_dropped_{0};
+  std::atomic<uint64_t> tx_send_errors_{0};
+  std::atomic<uint64_t> rx_error_frames_{0};
+  std::atomic<uint64_t> unknown_can_id_{0};
+
+  std::unordered_map<Motor_id, ActData> act_data_;
 };
 
-};  // namespace motor
+}  // namespace motor
 
 #endif

@@ -3,18 +3,19 @@ project(motor_ros)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 17)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(yaml-cpp REQUIRED)
 
-# 这个奇怪的变量居然在ROS库里也存在，打开就没办法找到共享库
-# set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(sockcanpp_CONCEPT_SUPPORT OFF CACHE BOOL "" FORCE)
 add_subdirectory(lib/libsockcanpp)
 
-# Generate ROS2 message interfaces
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Command.msg"
   "msg/State.msg"
@@ -23,23 +24,30 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 
 add_definitions(-DUSE_ROS)
 
-add_executable(motor_node src/motor_node.cpp src/motor.cpp)
+rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} rosidl_typesupport_cpp)
 
-target_include_directories(motor_node PRIVATE
+add_library(motor_core STATIC
+  src/motor.cpp
+  src/motor_control_system.cpp
+)
+
+target_include_directories(motor_core PUBLIC
   ${PROJECT_SOURCE_DIR}/include
   ${PROJECT_SOURCE_DIR}/lib/libsockcanpp/include
 )
 
-ament_target_dependencies(motor_node rclcpp std_msgs)
-
-# Link generated message typesupport
-rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} rosidl_typesupport_cpp)
-target_link_libraries(motor_node
+target_link_libraries(motor_core PUBLIC
   ${cpp_typesupport_target}
+  rclcpp::rclcpp
+  std_msgs::std_msgs
   sockcanpp
   yaml-cpp
   pthread
+  rt
 )
+
+add_executable(motor_node src/motor_node.cpp)
+target_link_libraries(motor_node PRIVATE motor_core)
 
 install(TARGETS motor_node
   DESTINATION lib/${PROJECT_NAME}
@@ -56,5 +64,22 @@ install(DIRECTORY launch/
 install(PROGRAMS scripts/setup_can.sh
   DESTINATION share/${PROJECT_NAME}/scripts
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_realtime_jitter
+    test/test_realtime_jitter.cpp
+    TIMEOUT 30
+  )
+  if(TARGET test_realtime_jitter)
+    target_link_libraries(test_realtime_jitter motor_core)
+    target_link_options(test_realtime_jitter PRIVATE
+      -Wl,--wrap=malloc
+      -Wl,--wrap=calloc
+      -Wl,--wrap=realloc
+      -Wl,--wrap=free
+    )
+  endif()
+endif()
 
 ament_package()
